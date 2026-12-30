@@ -21,7 +21,8 @@ Turn off any other night light first, then:
 ./install.sh
 ```
 
-It asks for your city, finds your monitors and tests each one with you.
+It asks for your city, finds your monitors, tests each one with you, and asks
+whether to start at login.
 
 It also asks for your password once, to let your user reach the graphics card's
 monitor control lines. Any program you run can then use them too. The script
@@ -29,7 +30,14 @@ shows what it changes before it does it.
 
 ## Use
 
-Open **Monitor Dusk** from the app menu, or:
+Click the moon in the top bar, or open **Monitor Dusk** from the app menu.
+Changes are saved as you make them, and moving a slider shows the night colours
+for a moment even in daytime.
+
+You can hide the moon with **Top bar icon** in the window. The night light keeps
+running. On GNOME, the moon only appears with an AppIndicator extension.
+
+In a terminal:
 
 | Command | What it does |
 |---|---|

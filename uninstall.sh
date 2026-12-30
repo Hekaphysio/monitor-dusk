@@ -9,6 +9,7 @@ if [ -f "$app/monitor_dusk.py" ] && ! python3 "$app/monitor_dusk.py" restore; th
 fi
 rm -f "${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user/monitor-dusk.service" \
   "$HOME/.local/bin/monitor-dusk" "$HOME/.local/share/applications/monitor-dusk.desktop" \
+  "$HOME/.local/share/icons/hicolor/scalable/apps/monitor-dusk-symbolic.svg" \
   "$app/monitor_dusk.py" "${XDG_CONFIG_HOME:-$HOME/.config}/monitor-dusk/config.json" \
   "${XDG_STATE_HOME:-$HOME/.local/state}/monitor-dusk/originals.json"
 systemctl --user daemon-reload

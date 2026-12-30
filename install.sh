@@ -30,6 +30,8 @@ units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 mkdir -p "$app" "$units" "$HOME/.local/bin" "$HOME/.local/share/applications"
 systemctl --user stop monitor-dusk 2>/dev/null || true
 install -m 755 monitor_dusk.py "$app/monitor_dusk.py"
+install -Dm 644 monitor-dusk-symbolic.svg \
+  "$HOME/.local/share/icons/hicolor/scalable/apps/monitor-dusk-symbolic.svg"
 ln -sf "$app/monitor_dusk.py" "$HOME/.local/bin/monitor-dusk"
 cat > "$units/monitor-dusk.service" <<T
 [Unit]
@@ -48,11 +50,17 @@ cat > "$HOME/.local/share/applications/monitor-dusk.desktop" <<T
 Type=Application
 Name=Monitor Dusk
 Comment=Night light using the monitor's own colour controls
-Icon=weather-clear-night-symbolic
+Icon=monitor-dusk-symbolic
 Exec=python3 "$app/monitor_dusk.py" window
 Categories=Settings;
 T
 python3 "$app/monitor_dusk.py" setup
 systemctl --user daemon-reload
-systemctl --user enable --now monitor-dusk
+read -rp 'Start it automatically when you log in? y/n [y]: ' login
+if [[ "${login:-y}" == [yY]* ]]; then
+  systemctl --user enable monitor-dusk
+else
+  systemctl --user disable monitor-dusk 2>/dev/null || true
+fi
+systemctl --user start monitor-dusk
 echo 'Done. Open "Monitor Dusk" from your app menu to adjust it.'

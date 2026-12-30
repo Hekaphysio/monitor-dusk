@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """monitor-dusk: a night light that uses the monitor's own colour controls (DDC/CI)."""
-import fcntl, hashlib, json, os, re, signal, sys, time
+import fcntl, hashlib, json, os, re, signal, subprocess, sys, threading, time
 from datetime import datetime, timedelta, timezone
 from functools import reduce
 from math import asin, cos, degrees, pi, radians, sin
@@ -13,7 +13,7 @@ CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or HOME / '.config') / APP / 'co
 ORIGINALS = Path(os.environ.get('XDG_STATE_HOME') or HOME / '.local/state') / APP / 'originals.json'
 RUNTIME = Path(os.environ.get('XDG_RUNTIME_DIR') or ORIGINALS.parent)
 PREVIEW = RUNTIME / (APP + '-preview.json')
-DEFAULTS = dict(city='', lat=0.0, lon=0.0, mode='auto', intensity=40, warmth=50, monitors=[])
+DEFAULTS = dict(city='', lat=0.0, lon=0.0, mode='auto', intensity=40, warmth=50, monitors=[], icon=True)
 GAINS = (0x16, 0x18, 0x1A)  # VCP codes: red, green, blue
 
 
@@ -173,16 +173,19 @@ def monitor_ids():
     return found
 
 
+def monitor_name(data):
+    return next((data[i + 5:i + 18].decode('ascii', 'replace').strip()
+                 for i in (54, 72, 90, 108) if data[i:i + 4] == b'\0\0\0\xfc'), 'Monitor')
+
+
 def detect():
     out = []
     for key, (bus, data) in monitor_ids().items():
-        name = next((data[i + 5:i + 18].decode('ascii', 'replace').strip()
-                     for i in (54, 72, 90, 108) if data[i:i + 4] == b'\0\0\0\xfc'), 'Monitor')
         try:
             values = [read(bus, c) for c in GAINS]
         except OSError:
             values = None
-        out.append(dict(id=key, name=name, bus=bus, gains=values))
+        out.append(dict(id=key, name=monitor_name(data), bus=bus, gains=values))
     return out
 
 
@@ -241,6 +244,143 @@ class Monitors:
         return all([self.apply(key, None, force=True) for key in list(self.base)])
 
 
+# --- top bar icon ----------------------------------------------------------
+
+TRAY_XML = '''<node><interface name="org.kde.StatusNotifierItem">
+<property name="Category" type="s" access="read"/><property name="Id" type="s" access="read"/>
+<property name="Title" type="s" access="read"/><property name="Status" type="s" access="read"/>
+<property name="IconName" type="s" access="read"/><property name="ItemIsMenu" type="b" access="read"/>
+<property name="Menu" type="o" access="read"/>
+<method name="Activate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+<method name="SecondaryActivate"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+<method name="ContextMenu"><arg type="i" direction="in"/><arg type="i" direction="in"/></method>
+<method name="Scroll"><arg type="i" direction="in"/><arg type="s" direction="in"/></method></interface>
+<interface name="com.canonical.dbusmenu">
+<property name="Version" type="u" access="read"/><property name="Status" type="s" access="read"/>
+<property name="TextDirection" type="s" access="read"/><property name="IconThemePath" type="as" access="read"/>
+<method name="GetLayout"><arg type="i" direction="in"/><arg type="i" direction="in"/><arg type="as" direction="in"/>
+<arg type="u" direction="out"/><arg type="(ia{sv}av)" direction="out"/></method>
+<method name="GetGroupProperties"><arg type="ai" direction="in"/><arg type="as" direction="in"/>
+<arg type="a(ia{sv})" direction="out"/></method>
+<method name="GetProperty"><arg type="i" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="out"/></method>
+<method name="Event"><arg type="i" direction="in"/><arg type="s" direction="in"/><arg type="v" direction="in"/>
+<arg type="u" direction="in"/></method>
+<method name="EventGroup"><arg type="a(isvu)" direction="in"/><arg type="ai" direction="out"/></method>
+<method name="AboutToShow"><arg type="i" direction="in"/><arg type="b" direction="out"/></method>
+<method name="AboutToShowGroup"><arg type="ai" direction="in"/><arg type="ai" direction="out"/><arg type="ai" direction="out"/></method>
+<signal name="LayoutUpdated"><arg type="u"/><arg type="i"/></signal></interface></node>'''
+
+
+def open_window():
+    # Its own unit, so the window outlives a restart of the night light.
+    keep = [f'--setenv={k}' for k in ('XDG_CONFIG_HOME', 'XDG_STATE_HOME') if k in os.environ]
+    subprocess.Popen(['systemd-run', '--user', '--collect', '--quiet', *keep,
+                      sys.executable, os.path.realpath(__file__), 'window'])
+
+
+def tray():
+    """Shows the icon while the 'icon' setting is on. Runs in a thread of the service."""
+    try:
+        from gi.repository import Gio, GLib
+    except ImportError:
+        return
+    V = GLib.Variant
+    entries = {1: 'Open Dusk', 2: '', 3: 'Auto', 4: 'On', 5: 'Off', 6: '', 7: 'Hide this icon'}
+    modes = {3: 'auto', 4: 'on', 5: 'off'}
+    state = dict(conn=None, rev=1, mode=None)
+
+    def props(i):
+        if i == 0:
+            return {'children-display': V('s', 'submenu')}
+        if not entries.get(i):
+            return {'type': V('s', 'separator')}
+        out = {'label': V('s', entries[i])}
+        if i in modes:
+            out['toggle-type'] = V('s', 'radio')
+            out['toggle-state'] = V('i', (DEFAULTS | load(CONFIG))['mode'] == modes[i])
+        return out
+
+    def clicked(i, event):
+        if event != 'clicked':
+            return
+        if i == 1:
+            open_window()
+        elif i in modes:
+            save(CONFIG, DEFAULTS | load(CONFIG) | dict(mode=modes[i]))
+        elif i == 7:
+            save(CONFIG, DEFAULTS | load(CONFIG) | dict(icon=False))
+
+    def call(conn, sender, path, iface, method, args, invocation):
+        a, out = args.unpack(), None
+        if method in ('Activate', 'SecondaryActivate'):
+            open_window()
+        elif method == 'GetLayout':
+            kids = [V('(ia{sv}av)', (i, props(i), [])) for i in entries] if a[0] == 0 else []
+            out = V('(u(ia{sv}av))', (state['rev'], (a[0], props(a[0]), kids)))
+        elif method == 'GetGroupProperties':
+            out = V('(a(ia{sv}))', ([(i, props(i)) for i in a[0] or [0, *entries]],))
+        elif method == 'GetProperty':
+            out = V('(v)', (props(a[0]).get(a[1], V('s', '')),))
+        elif method == 'Event':
+            clicked(a[0], a[1])
+        elif method == 'EventGroup':
+            for e in a[0]:
+                clicked(e[0], e[1])
+            out = V('(ai)', ([],))
+        elif method == 'AboutToShow':
+            out = V('(b)', (False,))
+        elif method == 'AboutToShowGroup':
+            out = V('(aiai)', ([], []))
+        invocation.return_value(out)
+
+    def prop(conn, sender, path, iface, name):
+        if iface == 'com.canonical.dbusmenu':
+            return dict(Version=V('u', 3), Status=V('s', 'normal'), TextDirection=V('s', 'ltr'),
+                        IconThemePath=V('as', []))[name]
+        return dict(Category=V('s', 'Hardware'), Id=V('s', APP), Title=V('s', 'Monitor Dusk'),
+                    Status=V('s', 'Active'), IconName=V('s', APP + '-symbolic'), ItemIsMenu=V('b', False),
+                    Menu=V('o', '/MenuBar'))[name]
+
+    def show():
+        # A connection of its own: closing it is what removes the icon.
+        address = Gio.dbus_address_get_for_bus_sync(Gio.BusType.SESSION)
+        flags = Gio.DBusConnectionFlags
+        conn = Gio.DBusConnection.new_for_address_sync(
+            address, flags.AUTHENTICATION_CLIENT | flags.MESSAGE_BUS_CONNECTION)
+        conn.set_exit_on_close(False)
+        for path, info in zip(('/StatusNotifierItem', '/MenuBar'), Gio.DBusNodeInfo.new_for_xml(TRAY_XML).interfaces):
+            conn.register_object(path, info, call, prop, None)
+        name = f'org.kde.StatusNotifierItem-{os.getpid()}-1'
+        Gio.bus_own_name_on_connection(conn, name, Gio.BusNameOwnerFlags.NONE, None, None)
+        watcher = 'org.kde.StatusNotifierWatcher'
+        # Also runs again whenever the desktop's panel restarts.
+        Gio.bus_watch_name_on_connection(conn, watcher, Gio.BusNameWatcherFlags.NONE, lambda c, *_: c.call(
+            watcher, '/StatusNotifierWatcher', watcher, 'RegisterStatusNotifierItem', V('(s)', (name,)),
+            None, Gio.DBusCallFlags.NONE, -1, None), None)
+        return conn
+
+    def check():
+        cfg = DEFAULTS | load(CONFIG)
+        try:
+            if state['conn'] and state['conn'].is_closed():
+                state['conn'] = None
+            if cfg['icon'] and not state['conn']:
+                state['conn'] = show()
+            elif not cfg['icon'] and state['conn']:
+                state['conn'].close_sync(None)
+                state['conn'] = None
+            if state['conn'] and cfg['mode'] != state['mode']:
+                state['mode'], state['rev'] = cfg['mode'], state['rev'] + 1
+                state['conn'].emit_signal(None, '/MenuBar', 'com.canonical.dbusmenu', 'LayoutUpdated',
+                                          V('(ui)', (state['rev'], 0)))
+        except GLib.Error as e:
+            print('top bar icon:', e.message, file=sys.stderr, flush=True)
+        return True
+    check()
+    GLib.timeout_add(1000, check)
+    GLib.MainLoop().run()
+
+
 # --- commands --------------------------------------------------------------
 
 def run():
@@ -248,6 +388,7 @@ def run():
     if not guard:
         sys.exit('monitor-dusk is already running.')
     signal.signal(signal.SIGTERM, lambda *_: sys.exit())
+    threading.Thread(target=tray, daemon=True).start()
     mons, wanted, since = Monitors(), None, 0
     try:
         while True:
@@ -328,33 +469,135 @@ def setup():
     print(f'\nSaved: {cfg["city"]}, {names}. {next_change(cfg)}.')
 
 
+CSS = '''
+window, headerbar { background: #0b0c0f; color: #e9e7e3; border: none; box-shadow: none; }
+headerbar { min-height: 40px; padding: 0 10px 0 24px; }
+window * { font-family: Inter, "Open Sans", Cantarell, sans-serif; text-shadow: none; -gtk-icon-shadow: none; }
+.brand { font-size: 11px; letter-spacing: 3px; color: #8d8b87; }
+.time { font-size: 54px; font-weight: 200; }
+.dim { font-size: 13px; color: #8d8b87; }
+.value { font-size: 13px; font-feature-settings: "tnum"; }
+entry { background: none; border: none; box-shadow: none; padding: 0; min-height: 24px; font-size: 13px;
+  color: #e9e7e3; caret-color: #e9e7e3; border-bottom: 1px solid #2a2c31; border-radius: 0; }
+entry:focus { border-bottom-color: #8d8b87; }
+button { background: none; border: none; box-shadow: none; outline: none; color: #8d8b87; }
+button:hover { color: #e9e7e3; }
+.mode { border-radius: 9px; padding: 8px 0; font-size: 13px; }
+.mode:checked { background: #1d1f24; color: #ffffff; }
+.mode:focus, scale:focus, switch:focus { outline: 1px solid #55575d; }
+.modes { background: #131418; border-radius: 11px; padding: 2px; }
+scale { padding: 6px 0; }
+scale trough { min-height: 2px; background: #24262b; border: none; border-radius: 1px; }
+scale highlight { min-height: 2px; border: none; border-radius: 1px; background: ACCENT; }
+scale slider { min-width: 14px; min-height: 14px; margin: -7px; border: none; border-radius: 7px;
+  background: #f4f2ee; box-shadow: none; }
+switch:disabled { opacity: .4; }
+.line { background: #1d1f24; min-height: 1px; }
+switch { background: #24262b; border: none; border-radius: 10px; min-height: 18px; font-size: 1px; color: transparent; }
+switch image { color: transparent; }
+switch:checked { background: ACCENT; }
+switch slider { min-width: 18px; min-height: 18px; border: none; border-radius: 9px; background: #f4f2ee; box-shadow: none; }
+'''
+
+
 def window():
-    import threading
     import gi
     gi.require_version('Gtk', '3.0')
-    from gi.repository import GLib, Gtk
+    gi.require_version('Gdk', '3.0')
+    from gi.repository import Gdk, GdkPixbuf, GLib, Gtk
     cfg = DEFAULTS | load(CONFIG)
-    win = Gtk.Window(title='Monitor Dusk', default_width=400, window_position=Gtk.WindowPosition.CENTER)
-    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12, margin=22)
-    win.add(box)
-    info = Gtk.Label(xalign=0)
-    preview = Gtk.CheckButton(label='Preview night colours now')
+    touched = 0
+    style = Gtk.CssProvider()
+    Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), style, 900)
+
+    def text(value, css, **props):
+        label = Gtk.Label(label=value, xalign=0, **props)
+        label.get_style_context().add_class(css)
+        return label
+
+    def tint():
+        """The colour white turns into at the current settings."""
+        return factors(cfg | dict(mode='on'), datetime.now(timezone.utc)) or (1, 1, 1)
+
+    win = Gtk.Window(title='Monitor Dusk', default_width=400, resizable=False,
+                     window_position=Gtk.WindowPosition.CENTER)
+    bar = Gtk.HeaderBar(show_close_button=False)
+    bar.set_custom_title(Gtk.Box())
+    bar.pack_start(text('DUSK', 'brand'))
+    shut = Gtk.Button.new_from_icon_name('window-close-symbolic', Gtk.IconSize.MENU)
+    shut.get_accessible().set_name('Close')
+    shut.connect('clicked', lambda *_: win.destroy())
+    bar.pack_end(shut)
+    win.set_titlebar(bar)
+    win.set_title('Monitor Dusk')
+    page = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    win.add(page)
+
+    sky = Gtk.Image()
+    page.add(sky)
+
+    def draw():
+        """Today's sun: the line is the horizon, the dot is now."""
+        w, h = 400, 190
+        now = datetime.now().astimezone()
+        start = now.replace(hour=0, minute=0, second=0)
+        heights = [elevation(start + timedelta(minutes=m), cfg['lat'], cfg['lon']) for m in range(0, 1441, 10)]
+        top, low = max(max(heights), 8), min(min(heights), -8)
+
+        def y(e):
+            return 24 + (top - e) / (top - low) * (h - 72)
+        color = 'rgb(%d,%d,%d)' % tuple(round(255 * c) for c in tint())
+        line = ' '.join(f'{i * w / 144:.1f},{y(e):.1f}' for i, e in enumerate(heights))
+        zero = round(y(0))
+        x, dot = (now.hour * 60 + now.minute) / 1440 * w, y(elevation(now, cfg['lat'], cfg['lon']))
+        svg = f'''<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}"><defs>
+<clipPath id="day"><rect width="{w}" height="{zero}"/></clipPath>
+<clipPath id="night"><rect y="{zero}" width="{w}" height="{h}"/></clipPath>
+<linearGradient id="fade"><stop offset="0" stop-color="#fff" stop-opacity="0"/><stop offset=".15" stop-color="#fff"
+ stop-opacity=".22"/><stop offset=".85" stop-color="#fff" stop-opacity=".22"/><stop offset="1" stop-color="#fff"
+ stop-opacity="0"/></linearGradient><radialGradient id="glow"><stop offset="0" stop-color="{color}"
+ stop-opacity=".38"/><stop offset="1" stop-color="{color}" stop-opacity="0"/></radialGradient></defs>
+<g fill="none" stroke="{color}" stroke-width="1.5"><polyline points="{line}" clip-path="url(#day)" opacity=".85"/>
+<polyline points="{line}" clip-path="url(#night)" opacity=".28"/></g>
+<rect y="{zero}" width="{w}" height="1" fill="url(#fade)"/>
+<circle cx="{x:.1f}" cy="{dot:.1f}" r="46" fill="url(#glow)"/>
+<circle cx="{x:.1f}" cy="{dot:.1f}" r="5.5" fill="{color}"/></svg>'''
+        loader = GdkPixbuf.PixbufLoader()
+        loader.write(svg.encode())
+        loader.close()
+        sky.set_from_pixbuf(loader.get_pixbuf())
+    box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=22, margin=24, margin_top=4)
+    page.add(box)
+    head = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    clock, event = text('', 'time'), text('', 'dim', valign=Gtk.Align.CENTER)
+    head.add(clock)
+    place = Gtk.Box(spacing=8)
+    place.add(event)
+    head.add(place)
+    box.add(head)
 
     def refresh(*_):
-        info.set_text(next_change(cfg))
-        save(PREVIEW, cfg | dict(until=time.time() + 4) | (dict(mode='on') if preview.get_active() else {}))
+        name, _, at = next_change(cfg).rpartition(' ')
+        clock.set_text(at if ':' in at else '\u2014')
+        event.set_text(name + ' in' if ':' in at else next_change(cfg) + ' in')
+        color = 'rgb(%d,%d,%d)' % tuple(round(255 * c) for c in tint())
+        style.load_from_data(CSS.replace('ACCENT', color).encode())
+        draw()
+        # Moving a slider shows the night colours for a moment, even in daytime.
+        show = dict(mode='on') if time.time() - touched < 2.5 else {}
+        save(PREVIEW, cfg | dict(until=time.time() + 4) | show)
         return True
 
     def change(**values):
         cfg.update(values)
+        save(CONFIG, cfg)
         refresh()
 
-    table = cities()
-    names = {(f'{c[0]} ({tz.split("/")[0]})'): c for tz, c in table.items()}
+    names = {f'{c[0]} ({tz.split("/")[0]})': c for tz, c in cities().items()}
     store = Gtk.ListStore(str)
     for n in sorted(names):
         store.append([n])
-    city = Gtk.Entry(text=cfg['city'], placeholder_text='City')
+    city = Gtk.Entry(text=cfg['city'], placeholder_text='City', width_chars=16, has_frame=False)
     done = Gtk.EntryCompletion(model=store, text_column=0, minimum_key_length=1)
     done.set_match_func(lambda c, key, it: key in store[it][0].lower())
     city.set_completion(done)
@@ -363,63 +606,108 @@ def window():
         if entry.get_text() in names:
             name, lat, lon = names[entry.get_text()]
             change(city=name, lat=lat, lon=lon)
+            GLib.idle_add(lambda: (entry.set_text(name), page.grab_focus(), False)[2])
     city.connect('changed', picked)
-    box.add(city)
-    box.add(info)
-    modes = Gtk.ComboBoxText()
-    for key, text in (('auto', 'Sunset to sunrise'), ('on', 'Always on'), ('off', 'Off')):
-        modes.append(key, text)
-    modes.set_active_id(cfg['mode'])
-    modes.connect('changed', lambda m: change(mode=m.get_active_id()))
+    place.add(city)
+
+    modes = Gtk.Box(homogeneous=True)
+    modes.get_style_context().add_class('modes')
+    first = None
+    for key, name in (('auto', 'Auto'), ('on', 'On'), ('off', 'Off')):
+        b = Gtk.RadioButton.new_with_label_from_widget(first, name)
+        first = first or b
+        b.set_mode(False)
+        b.get_style_context().add_class('mode')
+        b.set_active(cfg['mode'] == key)
+        b.connect('toggled', lambda w, k=key: w.get_active() and change(mode=k))
+        modes.pack_start(b, True, True, 0)
     box.add(modes)
-    for key, text in (('intensity', 'Intensity'), ('warmth', 'Warmth')):
-        row = Gtk.Box(spacing=10)
-        row.add(Gtk.Label(label=text, xalign=0, width_chars=9))
+
+    for key, name in (('intensity', 'Intensity'), ('warmth', 'Warmth')):
+        group = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        row = Gtk.Box()
+        value = text(str(cfg[key]), 'value')
+        row.pack_start(text(name, 'dim'), True, True, 0)
+        row.add(value)
         s = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
+        s.set_draw_value(False)
         s.set_value(cfg[key])
-        s.set_value_pos(Gtk.PositionType.RIGHT)
-        s.connect('value-changed', lambda w, k=key: change(**{k: round(w.get_value())}))
-        row.pack_start(s, True, True, 0)
-        box.add(row)
-    preview.connect('toggled', refresh)
-    box.add(preview)
-    screens = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-    screens.add(Gtk.Label(label='Looking for monitors...', xalign=0))
+        s.get_accessible().set_name(name)
+
+        def moved(w, k=key, v=value):
+            nonlocal touched
+            touched = time.time()
+            v.set_text(str(round(w.get_value())))
+            change(**{k: round(w.get_value())})
+        s.connect('value-changed', moved)
+        group.add(row)
+        group.add(s)
+        box.add(group)
+
+    screens = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+    # Rows are there from the start, because the window can't grow once it is open.
+    for _, data in monitor_ids().values():
+        row = Gtk.Box(height_request=20)
+        row.add(text(monitor_name(data), 'dim'))
+        screens.add(row)
+    if not screens.get_children():
+        screens.add(text('No monitors found', 'dim'))
     box.add(screens)
 
-    def toggled(button, m):
+    def toggled(switch, _, m):
         rest = [x for x in cfg['monitors'] if x['id'] != m['id']]
-        change(monitors=rest + ([dict(id=m['id'], name=m['name'])] if button.get_active() else []))
+        change(monitors=rest + ([dict(id=m['id'], name=m['name'])] if switch.get_active() else []))
 
     def found(items):
         for child in screens.get_children():
             screens.remove(child)
         for m in items:
-            b = Gtk.CheckButton(label=m['name'] + ('' if m['gains'] else ': no colour control'))
-            b.set_sensitive(bool(m['gains']))
-            b.set_active(any(x['id'] == m['id'] for x in cfg['monitors']))
-            b.connect('toggled', toggled, m)
-            screens.add(b)
+            row = Gtk.Box(height_request=20)
+            row.pack_start(text(m['name'], 'value' if m['gains'] else 'dim'), True, True, 0)
+            if m['gains']:
+                s = Gtk.Switch(active=any(x['id'] == m['id'] for x in cfg['monitors']), valign=Gtk.Align.CENTER)
+                s.get_accessible().set_name(m['name'])
+                s.connect('notify::active', toggled, m)
+                row.add(s)
+            else:
+                row.add(text('No colour control', 'dim'))
+            screens.add(row)
+        if not items:
+            screens.add(text('No monitors found', 'dim'))
         screens.show_all()
     threading.Thread(target=lambda: GLib.idle_add(found, detect()), daemon=True).start()
+
+    line = Gtk.Box()
+    line.get_style_context().add_class('line')
+    box.add(line)
+    options = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+    box.add(options)
+
+    def option(name, active, action, enabled=True):
+        row = Gtk.Box()
+        row.pack_start(text(name, 'dim'), True, True, 0)
+        s = Gtk.Switch(active=active, sensitive=enabled, valign=Gtk.Align.CENTER)
+        s.get_accessible().set_name(name)
+        s.connect('notify::active', lambda w, _: action(w.get_active()))
+        row.add(s)
+        options.add(row)
+
+    def service(*args):
+        return subprocess.run(['systemctl', '--user', *args, APP], capture_output=True, text=True).stdout.strip()
+    login = service('is-enabled')
+    option('Top bar icon', cfg['icon'], lambda on: change(icon=on))
+    option('Start at login', login == 'enabled', lambda on: service('enable' if on else 'disable'),
+           login in ('enabled', 'disabled'))
 
     def close(*_):
         PREVIEW.unlink(missing_ok=True)
         Gtk.main_quit()
-
-    def keep(*_):
-        save(CONFIG, cfg)
-        close()
-    buttons = Gtk.ButtonBox(layout_style=Gtk.ButtonBoxStyle.END, spacing=8)
-    for text, fn in (('Cancel', close), ('Save', keep)):
-        b = Gtk.Button(label=text)
-        b.connect('clicked', fn)
-        buttons.add(b)
-    box.add(buttons)
     win.connect('destroy', close)
-    win.show_all()
+    page.set_can_focus(True)
     refresh()
-    GLib.timeout_add(1500, refresh)
+    win.show_all()
+    page.grab_focus()
+    GLib.timeout_add(1000, refresh)
     Gtk.main()
 
 
