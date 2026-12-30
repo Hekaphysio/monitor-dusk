@@ -31,9 +31,9 @@ def save(path, data):
     os.replace(tmp, path)
 
 
-def lock():
+def lock(name=APP):
     RUNTIME.mkdir(parents=True, exist_ok=True)
-    f = open(RUNTIME / (APP + '.lock'), 'a')
+    f = open(RUNTIME / (name + '.lock'), 'a')
     try:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
@@ -501,6 +501,14 @@ switch slider { min-width: 18px; min-height: 18px; border: none; border-radius: 
 
 
 def window():
+    guard = lock(APP + '-window')
+    if not guard:  # already open: ask that one to come to the front
+        try:
+            os.kill(int((RUNTIME / (APP + '-window.lock')).read_text()), signal.SIGUSR1)
+        except (OSError, ValueError):
+            pass  # still starting
+        return
+    guard.truncate(0)
     import gi
     gi.require_version('Gtk', '3.0')
     gi.require_version('Gdk', '3.0')
@@ -707,6 +715,14 @@ def window():
     refresh()
     win.show_all()
     page.grab_focus()
+
+    def front():
+        win.hide()  # Wayland ignores a plain request for focus
+        win.show()
+        return True
+    GLib.unix_signal_add(GLib.PRIORITY_DEFAULT, signal.SIGUSR1, front)
+    guard.write(str(os.getpid()))
+    guard.flush()
     GLib.timeout_add(1000, refresh)
     Gtk.main()
 
