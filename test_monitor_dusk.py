@@ -1,7 +1,8 @@
 """Runs without a monitor: python3 test_monitor_dusk.py"""
-import tempfile, unittest
+import contextlib, io, tempfile, unittest
 from datetime import datetime, timezone
 from pathlib import Path
+from unittest import mock
 import monitor_dusk as d
 
 
@@ -51,6 +52,24 @@ class Fake(unittest.TestCase):
 
     def test_unknown_monitor(self):
         self.assertFalse(d.Monitors(self.file).apply('gone', (1, .5, .5)))
+
+    def test_uninstall_restores_first(self):
+        home = Path(tempfile.mkdtemp())
+        paths = dict(HOME=home, RUNTIME=home / 'run', PREVIEW=home / 'run/p.json', SYSTEM_FILES=(),
+                     CONFIG=home / '.config/monitor-dusk/config.json', ORIGINALS=home / 'state/o.json')
+        d.save(paths['CONFIG'], {})
+        d.Monitors(paths['ORIGINALS']).apply('m', (1, .5, .5))
+        with mock.patch.multiple(d, **paths, ask=lambda q, _: 'n' if 'anyway' in q else 'y'), \
+                mock.patch.object(d.Monitors.__init__, '__defaults__', (paths['ORIGINALS'],)), \
+                mock.patch.object(d.subprocess, 'run'), contextlib.redirect_stdout(io.StringIO()):
+            self.down = True
+            with self.assertRaises(SystemExit):
+                d.uninstall()
+            self.assertTrue(paths['CONFIG'].exists() and paths['ORIGINALS'].exists())
+            self.down = False
+            d.uninstall()
+        self.assertEqual(self.values(), [100, 98, 96])
+        self.assertFalse(paths['CONFIG'].exists() or paths['ORIGINALS'].exists())
 
 
 class Sun(unittest.TestCase):

@@ -14,6 +14,7 @@ ORIGINALS = Path(os.environ.get('XDG_STATE_HOME') or HOME / '.local/state') / AP
 RUNTIME = Path(os.environ.get('XDG_RUNTIME_DIR') or ORIGINALS.parent)
 PREVIEW = RUNTIME / (APP + '-preview.json')
 DEFAULTS = dict(city='', lat=0.0, lon=0.0, mode='auto', intensity=40, warmth=50, monitors=[], icon=True)
+SYSTEM_FILES = ('/etc/udev/rules.d/60-monitor-dusk.rules', '/etc/modules-load.d/monitor-dusk.conf')
 GAINS = (0x16, 0x18, 0x1A)  # VCP codes: red, green, blue
 
 
@@ -447,7 +448,7 @@ def setup():
     cfg = DEFAULTS | load(CONFIG) | choose_city()
     print('\nTurn off any other night light first. Looking for monitors...')
     if not any(os.access('/dev/' + b, os.R_OK | os.W_OK) for b in graphics_buses()):
-        sys.exit('No access to the monitor control lines. Run install.sh, or log out and in again.')
+        sys.exit('No access to the monitor control lines. Run the installer again, or log out and in.')
     cfg['monitors'] = []
     for m in detect():
         if not m['gains']:
@@ -467,6 +468,8 @@ def setup():
     save(CONFIG, cfg)
     names = ', '.join(m['name'] for m in cfg['monitors']) or 'no monitors'
     print(f'\nSaved: {cfg["city"]}, {names}. {next_change(cfg)}.')
+    if not cfg['monitors']:
+        sys.exit(1)
 
 
 CSS = '''
@@ -739,9 +742,55 @@ def restore():
     sys.exit(0 if Monitors().restore() else 1)
 
 
+def uninstall():
+    """Undoes install.sh. The monitors come first: nothing is removed until they are restored."""
+    data = HOME / '.local/share'
+    files = [CONFIG.parent.parent / f'systemd/user/{APP}.service', HOME / '.local/bin' / APP,
+             data / f'applications/{APP}.desktop', data / f'icons/hicolor/scalable/apps/{APP}-symbolic.svg',
+             data / APP / 'monitor_dusk.py', CONFIG, ORIGINALS, PREVIEW,
+             RUNTIME / (APP + '.lock'), RUNTIME / (APP + '-window.lock')]
+    system = [f for f in SYSTEM_FILES if os.path.exists(f)]
+    if ask("Restore the monitor's colours and remove Monitor Dusk? y/n", 'n').lower()[0] != 'y':
+        sys.exit('Nothing was removed.')
+    window_guard = lock(APP + '-window')
+    if not window_guard:
+        sys.exit('Close the Monitor Dusk window first, then run this again. Nothing was removed.')
+    subprocess.run(['systemctl', '--user', 'stop', APP], stderr=subprocess.DEVNULL)
+    guard = lock()
+    if not guard:
+        sys.exit('The night light is still running somewhere. Stop it, then run this again. Nothing was removed.')
+    mons = Monitors()
+    if not mons.restore():
+        print('\nA monitor could not be reached, so its colours are not restored.\n'
+              'The best fix is to turn it on and run this again. Its own red, green and blue values are:')
+        for values in mons.base.values():
+            print('  ' + ', '.join(map(str, values)))
+        if ask('Remove anyway? y/n', 'n').lower()[0] != 'y':
+            sys.exit('Nothing was removed. The night light is stopped.')
+    if system:
+        print('\nRemoving the monitor permission needs your password:')
+        print(*('  ' + f for f in system), sep='\n')
+        if subprocess.run(['sudo', 'rm', '-f', *system]).returncode:
+            sys.exit('\nThe permission was not removed, so everything else was left too.\n'
+                     'The night light is stopped. Run this again to finish.')
+        subprocess.run(['sudo', 'udevadm', 'control', '--reload'])
+        subprocess.run(['sudo', 'udevadm', 'trigger', '--subsystem-match=i2c-dev'])
+    subprocess.run(['systemctl', '--user', 'disable', APP], stderr=subprocess.DEVNULL)
+    for f in files:
+        f.unlink(missing_ok=True)
+    for folder in (data / APP, CONFIG.parent, ORIGINALS.parent):
+        if folder.is_dir() and not any(folder.iterdir()):
+            folder.rmdir()
+    subprocess.run(['systemctl', '--user', 'daemon-reload'])
+    print('\nRemoved.' + (' The permission ends fully when you next restart.' if system else ''))
+
+
 if __name__ == '__main__':
-    commands = dict(run=run, setup=setup, status=status, restore=restore, window=window)
+    commands = dict(run=run, setup=setup, status=status, restore=restore, window=window, uninstall=uninstall)
     name = sys.argv[1] if len(sys.argv) > 1 else 'window'
     if name not in commands:
-        sys.exit('Usage: monitor-dusk [window|setup|status|run|restore]')
-    commands[name]()
+        sys.exit('Usage: monitor-dusk [window|setup|status|run|restore|uninstall]')
+    try:
+        commands[name]()
+    except (KeyboardInterrupt, EOFError):
+        sys.exit('\nStopped.')
