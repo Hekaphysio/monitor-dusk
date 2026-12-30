@@ -1,0 +1,75 @@
+"""Runs without a monitor: python3 test_monitor_dusk.py"""
+import tempfile, unittest
+from datetime import datetime, timezone
+from pathlib import Path
+import monitor_dusk as d
+
+
+class Fake(unittest.TestCase):
+    def setUp(self):
+        self.regs = dict(zip(d.GAINS, (100, 98, 96)))
+        self.down = False
+        d.time.sleep = lambda s: None
+        d.monitor_ids = lambda: {'m': ('bus', b'')}
+        d.read = lambda bus, code: self.io(code)
+        d.send = lambda bus, code, v: self.io(code, v)
+        self.file = Path(tempfile.mkdtemp()) / 'o.json'
+
+    def io(self, code, v=None):
+        if self.down:
+            raise OSError('off')
+        if v is not None:
+            self.regs[code] = v
+        return self.regs[code]
+
+    def values(self):
+        return list(self.regs.values())
+
+    def test_restore_after_crash(self):
+        self.assertTrue(d.Monitors(self.file).apply('m', (1, .5, .5)))
+        self.assertEqual(self.values(), [100, 49, 48])
+        self.assertTrue(d.Monitors(self.file).restore())
+        self.assertEqual(self.values(), [100, 98, 96])
+        self.assertEqual(d.load(self.file), {})
+
+    def test_originals_kept_while_monitor_is_off(self):
+        m = d.Monitors(self.file)
+        m.apply('m', (1, .5, .5))
+        self.down = True
+        self.assertFalse(m.restore())
+        self.assertIn('m', d.load(self.file))
+        self.down = False
+        self.assertTrue(m.restore())
+        self.assertEqual(self.values(), [100, 98, 96])
+
+    def test_fast_update_then_confirm(self):
+        m = d.Monitors(self.file)
+        m.apply('m', (1, .5, .5), confirm=False)
+        self.regs[0x1A] = 7  # a lost write
+        m.apply('m', (1, .5, .5))
+        self.assertEqual(self.values(), [100, 49, 48])
+
+    def test_unknown_monitor(self):
+        self.assertFalse(d.Monitors(self.file).apply('gone', (1, .5, .5)))
+
+
+class Sun(unittest.TestCase):
+    def night(self, lat, lon, *when):
+        return d.is_night(datetime(*when, tzinfo=timezone.utc), dict(lat=lat, lon=lon))
+
+    def test_places(self):
+        self.assertFalse(self.night(51.5, -.13, 2026, 6, 21, 12))   # London noon
+        self.assertTrue(self.night(51.5, -.13, 2026, 6, 21, 0))
+        self.assertTrue(self.night(-33.87, 151.2, 2026, 6, 21, 12)) # Sydney evening
+        self.assertFalse(self.night(69.65, 18.96, 2026, 6, 21, 23)) # Tromso midnight sun
+        self.assertTrue(self.night(69.65, 18.96, 2026, 12, 21, 11)) # Tromso polar night
+
+    def test_city_table(self):
+        name, lat, lon = d.cities()['America/New_York']
+        self.assertEqual(name, 'New York')
+        self.assertAlmostEqual(lat, 40.71, 1)
+        self.assertAlmostEqual(lon, -74.0, 1)
+
+
+if __name__ == '__main__':
+    unittest.main()
