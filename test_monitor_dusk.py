@@ -71,6 +71,19 @@ class Fake(unittest.TestCase):
         self.assertEqual(self.values(), [100, 98, 96])
         self.assertFalse(paths['CONFIG'].exists() or paths['ORIGINALS'].exists())
 
+    def test_brightness(self):
+        self.regs[d.LIGHT] = 40
+        d.set_light('bus', 150, 50)  # half of this monitor's own maximum
+        self.assertEqual(self.regs[d.LIGHT], 75)
+        self.assertEqual(self.values()[:3], [100, 98, 96])
+
+    def test_brightness_lost_write(self):
+        self.regs[d.LIGHT] = 40
+        d.set_light('bus', 100, 70)
+        self.regs[d.LIGHT] = 40  # as if it never arrived
+        d.set_light('bus', 100, 70, confirm=True)
+        self.assertEqual(self.regs[d.LIGHT], 70)
+
 
 class Sun(unittest.TestCase):
     def night(self, lat, lon, *when):

@@ -16,6 +16,7 @@ PREVIEW = RUNTIME / (APP + '-preview.json')
 DEFAULTS = dict(city='', lat=0.0, lon=0.0, mode='auto', intensity=40, warmth=50, monitors=[], icon=True)
 SYSTEM_FILES = ('/etc/udev/rules.d/60-monitor-dusk.rules', '/etc/modules-load.d/monitor-dusk.conf')
 GAINS = (0x16, 0x18, 0x1A)  # VCP codes: red, green, blue
+LIGHT = 0x10  # VCP code: backlight brightness
 
 
 def load(path):
@@ -117,7 +118,8 @@ def send(bus, code, value):
         time.sleep(.05)  # DDC/CI minimum gap
 
 
-def read(bus, code):
+def query(bus, code):
+    """(current value, maximum)"""
     for attempt in range(4):
         try:
             with open('/dev/' + bus, 'r+b', buffering=0) as f:
@@ -129,11 +131,21 @@ def read(bus, code):
                 raise OSError('bad reply')
             if r[3]:
                 raise OSError('control not supported')
-            return int.from_bytes(r[8:10], 'big')
+            return int.from_bytes(r[8:10], 'big'), int.from_bytes(r[6:8], 'big')
         except OSError:
             if attempt == 3:
                 raise
             time.sleep(.1)
+
+
+def read(bus, code):
+    return query(bus, code)[0]
+
+
+def set_light(bus, top, percent, confirm=False):
+    v = round(top * percent / 100)
+    if not confirm or read(bus, LIGHT) != v:
+        send(bus, LIGHT, v)
 
 
 def graphics_buses():
@@ -186,7 +198,11 @@ def detect():
             values = [read(bus, c) for c in GAINS]
         except OSError:
             values = None
-        out.append(dict(id=key, name=monitor_name(data), bus=bus, gains=values))
+        try:
+            light = query(bus, LIGHT) if values else None
+        except OSError:
+            light = None
+        out.append(dict(id=key, name=monitor_name(data), bus=bus, gains=values, light=light))
     return out
 
 
@@ -494,7 +510,7 @@ scale trough { min-height: 2px; background: #24262b; border: none; border-radius
 scale highlight { min-height: 2px; border: none; border-radius: 1px; background: ACCENT; }
 scale slider { min-width: 14px; min-height: 14px; margin: -7px; border: none; border-radius: 7px;
   background: #f4f2ee; box-shadow: none; }
-switch:disabled { opacity: .4; }
+switch:disabled, scale:disabled { opacity: .4; }
 .line { background: #1d1f24; min-height: 1px; }
 switch { background: #24262b; border: none; border-radius: 10px; min-height: 18px; font-size: 1px; color: transparent; }
 switch image { color: transparent; }
@@ -634,26 +650,82 @@ def window():
         modes.pack_start(b, True, True, 0)
     box.add(modes)
 
-    for key, name in (('intensity', 'Intensity'), ('warmth', 'Warmth')):
+    def slider(name, start, moved):
         group = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         row = Gtk.Box()
-        value = text(str(cfg[key]), 'value')
+        value = text(str(start), 'value')
         row.pack_start(text(name, 'dim'), True, True, 0)
         row.add(value)
         s = Gtk.Scale.new_with_range(Gtk.Orientation.HORIZONTAL, 0, 100, 1)
         s.set_draw_value(False)
-        s.set_value(cfg[key])
+        s.set_value(start)
         s.get_accessible().set_name(name)
 
-        def moved(w, k=key, v=value):
-            nonlocal touched
-            touched = time.time()
-            v.set_text(str(round(w.get_value())))
-            change(**{k: round(w.get_value())})
-        s.connect('value-changed', moved)
+        def update(w):
+            value.set_text(str(round(w.get_value())))
+            moved(round(w.get_value()))
+        s.connect('value-changed', update)
         group.add(row)
         group.add(s)
         box.add(group)
+        return s, value
+
+    # Brightness belongs to the monitor: it is not saved here, and the service never touches it.
+    lights, job, wake = [], [], threading.Event()
+
+    def targets():
+        on = {x['id'] for x in cfg['monitors']}
+        return [m for m in lights if m['id'] in on and m['light'][1]]
+
+    def dim(percent):
+        if light.get_sensitive():
+            ms = targets()
+            for m in ms:
+                m['light'] = round(m['light'][1] * percent / 100), m['light'][1]
+            job[:] = [(ms, percent)]
+            wake.set()
+
+    def follow():
+        """Sends the latest slider position, then checks it once the slider rests."""
+        last = None
+        while True:
+            confirm = not wake.wait(.5 if last else None)
+            if not confirm:
+                wake.clear()
+                last = job[0]
+            ms, percent = last
+            for m in ms:
+                try:
+                    set_light(m['bus'], m['light'][1], percent, confirm)
+                except OSError as e:
+                    print(f'{m["name"]}: brightness: {e}', file=sys.stderr, flush=True)
+            if confirm:
+                last = None
+
+    def show_light():
+        """The slider follows the first monitor that is switched on."""
+        ms = targets()
+        light.set_sensitive(False)  # showing a value must not send it
+        if ms:
+            now, top = ms[0]['light']
+            light.set_value(100 * now / top)
+            light_value.set_text(str(round(100 * now / top)))
+            light.set_sensitive(True)
+        else:
+            light_value.set_text('\u2014')
+
+    light, light_value = slider('Brightness', 0, dim)
+    show_light()
+    threading.Thread(target=follow, daemon=True).start()
+
+    def night(key):
+        def moved(v):
+            nonlocal touched
+            touched = time.time()
+            change(**{key: v})
+        return moved
+    for key, name in (('intensity', 'Intensity'), ('warmth', 'Warmth')):
+        slider(name, cfg[key], night(key))
 
     screens = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
     # Rows are there from the start, because the window can't grow once it is open.
@@ -668,6 +740,7 @@ def window():
     def toggled(switch, _, m):
         rest = [x for x in cfg['monitors'] if x['id'] != m['id']]
         change(monitors=rest + ([dict(id=m['id'], name=m['name'])] if switch.get_active() else []))
+        show_light()
 
     def found(items):
         for child in screens.get_children():
@@ -686,6 +759,8 @@ def window():
         if not items:
             screens.add(text('No monitors found', 'dim'))
         screens.show_all()
+        lights[:] = [m for m in items if m['light']]
+        show_light()
     threading.Thread(target=lambda: GLib.idle_add(found, detect()), daemon=True).start()
 
     line = Gtk.Box()

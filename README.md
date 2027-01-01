@@ -54,6 +54,9 @@ a moment, even in daytime.
 
 The accent in the window is the colour white takes on at night.
 
+**Brightness** sets the monitor's own backlight, day and night. Dusk doesn't
+change it at sunset or put it back when it stops.
+
 You can hide the moon with **Top bar icon**; the night light keeps running. On
 GNOME, the moon needs an AppIndicator extension.
 
