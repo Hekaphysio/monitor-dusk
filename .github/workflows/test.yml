@@ -1,0 +1,31 @@
+name: Test
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python: ['3.9', '3.14']
+    steps:
+      - uses: actions/checkout@v5
+      - uses: actions/setup-python@v6
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python test_monitor_dusk.py
+      - run: shellcheck install.sh
+  release:
+    # A tag such as v0.1.0 publishes the files the installer downloads.
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v5
+      - run: gh release create "$GITHUB_REF_NAME" install.sh monitor_dusk.py monitor-dusk-symbolic.svg --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}

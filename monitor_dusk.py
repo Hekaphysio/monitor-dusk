@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """monitor-dusk: a night light that uses the monitor's own colour controls (DDC/CI)."""
-import fcntl, hashlib, json, os, re, signal, subprocess, sys, threading, time
+import fcntl, hashlib, json, os, queue, re, signal, subprocess, sys, threading, time
 from datetime import datetime, timedelta, timezone
 from functools import reduce
 from math import asin, cos, degrees, pi, radians, sin
@@ -13,10 +13,11 @@ CONFIG = Path(os.environ.get('XDG_CONFIG_HOME') or HOME / '.config') / APP / 'co
 ORIGINALS = Path(os.environ.get('XDG_STATE_HOME') or HOME / '.local/state') / APP / 'originals.json'
 RUNTIME = Path(os.environ.get('XDG_RUNTIME_DIR') or ORIGINALS.parent)
 PREVIEW = RUNTIME / (APP + '-preview.json')
-DEFAULTS = dict(city='', lat=0.0, lon=0.0, mode='auto', intensity=40, warmth=50, monitors=[], icon=True)
+DEFAULTS = dict(city='', lat=0.0, lon=0.0, mode='auto', intensity=40, warmth=50, dim=0, monitors=[], icon=True)
 SYSTEM_FILES = ('/etc/udev/rules.d/60-monitor-dusk.rules', '/etc/modules-load.d/monitor-dusk.conf')
 GAINS = (0x16, 0x18, 0x1A)  # VCP codes: red, green, blue
 LIGHT = 0x10  # VCP code: backlight brightness
+FADE = 30  # minutes
 
 
 def load(path):
@@ -96,11 +97,22 @@ def next_change(cfg):
     return 'No sunrise today' if start else 'No sunset today'
 
 
+def strength(cfg, when):
+    """How much of the night applies, 0 to 1. It fades in from sunset and out from sunrise."""
+    if cfg['mode'] != 'auto':
+        return int(cfg['mode'] == 'on')
+    def night(m):
+        return is_night(when - timedelta(minutes=m), cfg)
+    if night(0) == night(FADE):
+        return int(night(0))
+    return sum(map(night, range(FADE))) / FADE
+
+
 def factors(cfg, when):
     """Red/green/blue multipliers, or None for the monitor's normal colours."""
-    if cfg['mode'] == 'off' or not cfg['intensity'] or (cfg['mode'] == 'auto' and not is_night(when, cfg)):
+    s, w = strength(cfg, when) * cfg['intensity'] / 100, cfg['warmth'] / 100
+    if not s:
         return None
-    s, w = cfg['intensity'] / 100, cfg['warmth'] / 100
     return 1, 1 - s * (.13 + .19 * w), 1 - s * (.4 + .3 * w)
 
 
@@ -113,6 +125,7 @@ def packet(data):
 
 def send(bus, code, value):
     with open('/dev/' + bus, 'r+b', buffering=0) as f:
+        fcntl.flock(f, fcntl.LOCK_EX)  # the service and the window take turns
         fcntl.ioctl(f, 0x703, 0x37)
         f.write(packet([3, code, value >> 8, value & 255]))
         time.sleep(.05)  # DDC/CI minimum gap
@@ -123,6 +136,7 @@ def query(bus, code):
     for attempt in range(4):
         try:
             with open('/dev/' + bus, 'r+b', buffering=0) as f:
+                fcntl.flock(f, fcntl.LOCK_EX)
                 fcntl.ioctl(f, 0x703, 0x37)
                 f.write(packet([1, code]))
                 time.sleep(.07)
@@ -146,6 +160,18 @@ def set_light(bus, top, percent, confirm=False):
     v = round(top * percent / 100)
     if not confirm or read(bus, LIGHT) != v:
         send(bus, LIGHT, v)
+
+
+def nudge(cfg, percent):
+    """Moves the brightness of every monitor in use up or down."""
+    found = monitor_ids()
+    for m in cfg['monitors']:
+        try:
+            bus = found[m['id']][0]
+            now, top = query(bus, LIGHT)
+            send(bus, LIGHT, max(0, min(top, now + round(top * percent / 100))))
+        except (OSError, KeyError):
+            pass  # off, unplugged or without brightness control
 
 
 def graphics_buses():
@@ -199,7 +225,7 @@ def detect():
         except OSError:
             values = None
         try:
-            light = query(bus, LIGHT) if values else None
+            light = query(bus, LIGHT)
         except OSError:
             light = None
         out.append(dict(id=key, name=monitor_name(data), bus=bus, gains=values, light=light))
@@ -211,7 +237,29 @@ class Monitors:
 
     def __init__(self, file=ORIGINALS):
         self.file, self.base = file, load(file)
-        self.bus, self.done, self.sent, self.retry = {}, {}, {}, {}
+        self.bus, self.done, self.sent = {}, {}, {}
+        self.retry, self.wait = {}, {}
+        # Brightness before dimming, and what was sent since: {id: {day, sent}}, or {id: {left}}
+        # when you changed it yourself and it is left alone until the night is over.
+        self.light_file = file.with_name('brightness.json')
+        self.lights, self.dimmed = load(self.light_file), {}
+
+    def find(self, key):
+        if key not in self.bus:
+            self.bus[key] = monitor_ids()[key][0]
+        return self.bus[key]
+
+    def failed(self, what, e):
+        if what not in self.wait:
+            reason = 'not reachable' if isinstance(e, KeyError) else e or 'not reachable'
+            print(f'{what}: {reason}; will keep trying', file=sys.stderr, flush=True)
+        self.wait[what] = min(60, 2 * self.wait.get(what, 7.5))
+        self.retry[what] = time.monotonic() + self.wait[what]
+
+    def worked(self, what):
+        self.retry.pop(what, None)
+        if self.wait.pop(what, None):
+            print(f'{what}: working again', file=sys.stderr, flush=True)
 
     def write(self, key, want, confirm):
         sent = self.sent.setdefault(key, {})
@@ -237,19 +285,18 @@ class Monitors:
         if not force and time.monotonic() < self.retry.get(key, 0):
             return False
         try:
-            if key not in self.bus:
-                self.bus[key] = monitor_ids()[key][0]
+            self.find(key)
             if key not in self.base:
                 self.base[key] = [read(self.bus[key], c) for c in GAINS]
                 save(self.file, self.base)
             self.done.pop(key, None)
             self.write(key, want, confirm)
         except (OSError, KeyError) as e:
-            print(f'{key}: {e or "not reachable"}; trying again in 15 s', file=sys.stderr, flush=True)
             for d in (self.bus, self.sent, self.done):
                 d.pop(key, None)
-            self.retry[key] = time.monotonic() + 15
+            self.failed(key, e)
             return False
+        self.worked(key)
         if confirm:
             self.done[key] = want
             if want is None:
@@ -257,8 +304,53 @@ class Monitors:
                 save(self.file, self.base)
         return True
 
+    def note(self, key, state):
+        self.lights.pop(key, None)
+        if state:
+            self.lights[key] = state
+        save(self.light_file, self.lights)
+
+    def dim(self, key, level, night, force=False):
+        """Lowers the brightness by level (0 to 1) as the night comes in, and brings it back."""
+        cut, state, what = level * night, self.lights.get(key), key + ' brightness'
+        if self.dimmed.get(key, 0 if not state else None) == cut:
+            return True
+        if state and 'left' in state and (not cut or state['left'] != level):
+            self.note(key, None)
+            state = None
+        if state and 'left' in state or not (state or cut):
+            self.dimmed[key] = cut
+            return True
+        if not force and time.monotonic() < self.retry.get(what, 0):
+            return False
+        try:
+            bus = self.find(key)
+            got = start = query(bus, LIGHT)[0]
+            if state and start not in state['sent']:  # you changed it
+                self.note(key, dict(left=level) if cut else None)
+            else:
+                day = state['day'] if state else start
+                goal = round(day * (1 - cut))
+                for _ in range(3):
+                    if got == goal:
+                        break
+                    self.note(key, dict(day=day, sent=[got, goal]))  # first, in case of a crash
+                    send(bus, LIGHT, goal)
+                    got = query(bus, LIGHT)[0]
+                if not cut and got == start != goal:
+                    raise OSError('value not accepted')
+                self.note(key, dict(day=day, sent=[got]) if cut else None)
+        except (OSError, KeyError) as e:
+            self.bus.pop(key, None)
+            self.failed(what, e)
+            return False
+        self.dimmed[key] = cut
+        self.worked(what)
+        return True
+
     def restore(self):
-        return all([self.apply(key, None, force=True) for key in list(self.base)])
+        return all([self.apply(key, None, force=True) for key in list(self.base)]
+                   + [self.dim(key, 0, 0, force=True) for key, s in list(self.lights.items()) if 'day' in s])
 
 
 # --- top bar icon ----------------------------------------------------------
@@ -327,10 +419,24 @@ def tray():
         elif i == 7:
             save(CONFIG, DEFAULTS | load(CONFIG) | dict(icon=False))
 
+    steps = queue.SimpleQueue()
+
+    def scroll():
+        while True:
+            total = steps.get()
+            while not steps.empty():
+                total += steps.get()
+            nudge(DEFAULTS | load(CONFIG), 5 * total)
+    threading.Thread(target=scroll, daemon=True).start()
+    # GNOME passes the wheel on with the opposite sign.
+    up = -1 if 'GNOME' in os.environ.get('XDG_CURRENT_DESKTOP', '') else 1
+
     def call(conn, sender, path, iface, method, args, invocation):
         a, out = args.unpack(), None
         if method in ('Activate', 'SecondaryActivate'):
             open_window()
+        elif method == 'Scroll' and a[0] and a[1].lower() == 'vertical':
+            steps.put(up if a[0] > 0 else -up)
         elif method == 'GetLayout':
             kids = [V('(ia{sv}av)', (i, props(i), [])) for i in entries] if a[0] == 0 else []
             out = V('(u(ia{sv}av))', (state['rev'], (a[0], props(a[0]), kids)))
@@ -412,8 +518,11 @@ def run():
             tmp = load(PREVIEW)
             live = tmp.get('until', 0) > time.time()
             cfg = DEFAULTS | (tmp if live else load(CONFIG))
-            f = factors(cfg, datetime.now(timezone.utc))
-            want = {key: None for key in mons.base} | {m['id']: f for m in cfg['monitors']}
+            now = datetime.now(timezone.utc)
+            f, night = factors(cfg, now), strength(cfg, now)
+            used = {m['id'] for m in cfg['monitors']}
+            want = {key: None for key in mons.base} | {
+                m['id']: f for m in cfg['monitors'] if m.get('colour', True)}
             changed = want != wanted
             if changed:
                 wanted, since = want, time.monotonic()
@@ -421,6 +530,8 @@ def run():
             if changed or settled:  # follow a moving slider, then confirm
                 for key, k in want.items():
                     mons.apply(key, k, confirm=settled)
+            for key in used | set(mons.lights):
+                mons.dim(key, cfg['dim'] / 100 if key in used else 0, night)
             time.sleep(.05 if live else .5)
     except KeyboardInterrupt:
         pass
@@ -467,6 +578,10 @@ def setup():
         sys.exit('No access to the monitor control lines. Run the installer again, or log out and in.')
     cfg['monitors'] = []
     for m in detect():
+        if not m['gains'] and m['light']:
+            if ask(f'\n{m["name"]}: no colour control, only brightness. Use it? y/n', 'y').lower()[0] == 'y':
+                cfg['monitors'].append(dict(id=m['id'], name=m['name'], colour=False))
+            continue
         if not m['gains']:
             print(f'\n{m["name"]}: no colour control. Look for "DDC/CI" in its own menu and turn it on.')
             continue
@@ -671,14 +786,16 @@ def window():
         return s, value
 
     # Brightness belongs to the monitor: it is not saved here, and the service never touches it.
-    lights, job, wake = [], [], threading.Event()
+    lights, job, wake, dragged, seen = [], [], threading.Event(), 0, None
 
     def targets():
         on = {x['id'] for x in cfg['monitors']}
         return [m for m in lights if m['id'] in on and m['light'][1]]
 
     def dim(percent):
+        nonlocal dragged
         if light.get_sensitive():
+            dragged = time.time()
             ms = targets()
             for m in ms:
                 m['light'] = round(m['light'][1] * percent / 100), m['light'][1]
@@ -714,6 +831,27 @@ def window():
         else:
             light_value.set_text('\u2014')
 
+    def reread():
+        """Keeps the slider true while the night light dims the monitor."""
+        nonlocal seen
+        try:
+            stamp = ORIGINALS.with_name('brightness.json').stat().st_mtime_ns
+        except OSError:
+            stamp = None
+        if stamp != seen and time.time() - dragged > 2:
+            seen = stamp
+
+            def work(ms):
+                for m in ms:
+                    try:
+                        m['light'] = query(m['bus'], LIGHT)
+                    except OSError:
+                        pass
+                GLib.idle_add(lambda: time.time() - dragged > 2 and show_light() and None)
+            threading.Thread(target=work, args=(list(lights),), daemon=True).start()
+        return True
+    GLib.timeout_add(1000, reread)
+
     light, light_value = slider('Brightness', 0, dim)
     show_light()
     threading.Thread(target=follow, daemon=True).start()
@@ -724,7 +862,7 @@ def window():
             touched = time.time()
             change(**{key: v})
         return moved
-    for key, name in (('intensity', 'Intensity'), ('warmth', 'Warmth')):
+    for key, name in (('intensity', 'Intensity'), ('warmth', 'Warmth'), ('dim', 'Night dimming')):
         slider(name, cfg[key], night(key))
 
     screens = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
@@ -739,22 +877,28 @@ def window():
 
     def toggled(switch, _, m):
         rest = [x for x in cfg['monitors'] if x['id'] != m['id']]
-        change(monitors=rest + ([dict(id=m['id'], name=m['name'])] if switch.get_active() else []))
+        change(monitors=rest + ([dict(id=m['id'], name=m['name']) | ({} if m['gains'] else dict(colour=False))]
+                              if switch.get_active() else []))
         show_light()
+
+    def usable(m):
+        return m['gains'] or m['light']
 
     def found(items):
         for child in screens.get_children():
             screens.remove(child)
         for m in items:
             row = Gtk.Box(height_request=20)
-            row.pack_start(text(m['name'], 'value' if m['gains'] else 'dim'), True, True, 0)
-            if m['gains']:
+            row.pack_start(text(m['name'], 'value' if usable(m) else 'dim'), True, True, 0)
+            if usable(m):
+                if not m['gains']:
+                    row.add(text('Brightness only', 'dim', margin_end=12))
                 s = Gtk.Switch(active=any(x['id'] == m['id'] for x in cfg['monitors']), valign=Gtk.Align.CENTER)
                 s.get_accessible().set_name(m['name'])
                 s.connect('notify::active', toggled, m)
                 row.add(s)
             else:
-                row.add(text('No colour control', 'dim'))
+                row.add(text('No control', 'dim'))
             screens.add(row)
         if not items:
             screens.add(text('No monitors found', 'dim'))
@@ -807,7 +951,8 @@ def window():
 
 def status():
     for m in detect():
-        print(f'{m["name"]}  ({m["bus"]})  red/green/blue: {m["gains"] or "no colour control"}')
+        print(f'{m["name"]}  ({m["bus"]})  red/green/blue: {m["gains"] or "no colour control"}  '
+              f'brightness: {m["light"][0] if m["light"] else "no control"}')
 
 
 def restore():
@@ -822,7 +967,7 @@ def uninstall():
     data = HOME / '.local/share'
     files = [CONFIG.parent.parent / f'systemd/user/{APP}.service', HOME / '.local/bin' / APP,
              data / f'applications/{APP}.desktop', data / f'icons/hicolor/scalable/apps/{APP}-symbolic.svg',
-             data / APP / 'monitor_dusk.py', CONFIG, ORIGINALS, PREVIEW,
+             data / APP / 'monitor_dusk.py', CONFIG, ORIGINALS, ORIGINALS.with_name('brightness.json'), PREVIEW,
              RUNTIME / (APP + '.lock'), RUNTIME / (APP + '-window.lock')]
     system = [f for f in SYSTEM_FILES if os.path.exists(f)]
     if ask("Restore the monitor's colours and remove Monitor Dusk? y/n", 'n').lower()[0] != 'y':

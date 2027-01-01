@@ -2,10 +2,10 @@
 
 A night light for Linux that keeps blacks black.
 
-![The Monitor Dusk window: a curve of today's sun, the time of sunset in Lisbon, and sliders for intensity and warmth](docs/hero.webp)
+![The Monitor Dusk window: a curve of today's sun, the time of sunset in Lisbon, and sliders for brightness, intensity, warmth and night dimming](docs/hero.webp)
 
-At sunset it warms the screen by lowering green and blue in the monitor itself.
-At sunrise it puts your colours back.
+From sunset it slowly warms the screen, over half an hour, by lowering green and
+blue in the monitor itself. From sunrise it brings your colours back the same way.
 
 ![Two drawings of the same dark screen. With a tint over the picture, the black background turns brown. With the colour lowered in the monitor, it stays black.](docs/why.png)
 
@@ -16,7 +16,7 @@ white made both ways.
 ## Install
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/Hekaphysio/monitor-dusk/main/install.sh | bash
+curl -fsSL https://github.com/Hekaphysio/monitor-dusk/releases/latest/download/install.sh | bash
 ```
 
 It checks what it needs, asks for your city, and tests each monitor with you.
@@ -29,7 +29,7 @@ say no.
 To read the script before running it:
 
 ```bash
-curl -fsSLO https://raw.githubusercontent.com/Hekaphysio/monitor-dusk/main/install.sh
+curl -fsSLO https://github.com/Hekaphysio/monitor-dusk/releases/latest/download/install.sh
 less install.sh
 bash install.sh
 ```
@@ -39,7 +39,7 @@ bash install.sh
 ## You need
 
 - An external monitor with DDC/CI and adjustable colour. Laptop screens and many
-  TVs won't work.
+  TVs won't work. With brightness control alone, only the brightness part works.
 - Linux with systemd, and Python 3.9 or newer.
 - GTK 3 for Python. If it is missing, the installer names the packages for
   Debian, Ubuntu, Fedora, Arch and openSUSE.
@@ -54,8 +54,12 @@ a moment, even in daytime.
 
 The accent in the window is the colour white takes on at night.
 
-**Brightness** sets the monitor's own backlight, day and night. Dusk doesn't
-change it at sunset or put it back when it stops.
+**Brightness** sets the monitor's own backlight, day and night. You can also
+scroll over the moon.
+
+**Night dimming** lowers the brightness along with the colours, and brings it back
+in the morning. At 0 it is off. If you change the brightness yourself during the
+night, Dusk leaves it alone until the next evening.
 
 You can hide the moon with **Top bar icon**; the night light keeps running. On
 GNOME, the moon needs an AppIndicator extension.
@@ -66,14 +70,14 @@ isn't in the list, pick the nearest one.
 | Command | What it does |
 |---|---|
 | `monitor-dusk` | Opens the window |
-| `monitor-dusk status` | Shows your monitors and their current colour values |
-| `monitor-dusk uninstall` | Restores your colours, then removes everything |
+| `monitor-dusk status` | Shows your monitors and their current colour and brightness values |
+| `monitor-dusk uninstall` | Restores your colours and brightness, then removes everything |
 
 If the command isn't found, log out and in, or use `~/.local/bin/monitor-dusk`.
 
 ## If it doesn't work
 
-- **"No colour control":** turn on DDC/CI in the monitor's own menu.
+- **"No control" or "Brightness only":** turn on DDC/CI in the monitor's own menu.
 - **Nothing changes:** set the monitor's colour preset to Custom or User.
 - **The screen turns too orange:** turn off any other night light.
 - **Colours stuck after a crash:** the originals are saved on disk. Run

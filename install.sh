@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Installs or updates monitor-dusk for the current user. Run as yourself, not with sudo.
-#   curl -fsSL https://raw.githubusercontent.com/Hekaphysio/monitor-dusk/main/install.sh | bash
+#   curl -fsSL https://github.com/Hekaphysio/monitor-dusk/releases/latest/download/install.sh | bash
 # Everything is inside functions, and the last line starts them, so a download
 # that breaks off halfway does nothing.
 set -euo pipefail
 
-source_url=https://raw.githubusercontent.com/Hekaphysio/monitor-dusk/main
+source_url=https://github.com/Hekaphysio/monitor-dusk/releases/latest/download
 files=(monitor_dusk.py monitor-dusk-symbolic.svg)
 modules=/etc/modules-load.d/monitor-dusk.conf
 rules=/etc/udev/rules.d/60-monitor-dusk.rules
