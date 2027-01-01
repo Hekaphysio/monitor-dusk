@@ -151,6 +151,7 @@ main() {
   check
   fetch
   allow
+  # shellcheck disable=SC2088  # shown to the user, not run
   [[ ":$PATH:" == *":$HOME/.local/bin:"* ]] || command='~/.local/bin/monitor-dusk'
 
   # The service file is written last, so having both means an earlier install was finished.
