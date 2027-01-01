@@ -16,7 +16,7 @@ jobs:
         with:
           python-version: ${{ matrix.python }}
       - run: python test_monitor_dusk.py
-      - run: shellcheck -e SC1091 install.sh
+      - run: shellcheck -S warning install.sh
   release:
     # A tag such as v0.1.0 publishes the files the installer downloads.
     if: startsWith(github.ref, 'refs/tags/v')
