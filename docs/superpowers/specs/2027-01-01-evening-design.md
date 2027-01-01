@@ -14,3 +14,8 @@
 - **Control lines:** every exchange takes a file lock, since the service, the window and
   the scroll wheel can all use them.
 - **Releases:** pushing a `v*` tag runs the tests and publishes the files the installer uses.
+
+## Layout (2027-01-01)
+
+Brightness stands alone because it always applies; Intensity, Warmth and Dimming sit under
+"At night". Time and city share a line, and monitors and options share one list.

@@ -680,14 +680,14 @@ def window():
 
     def draw():
         """Today's sun: the line is the horizon, the dot is now."""
-        w, h = 400, 190
+        w, h = 400, 164
         now = datetime.now().astimezone()
         start = now.replace(hour=0, minute=0, second=0)
         heights = [elevation(start + timedelta(minutes=m), cfg['lat'], cfg['lon']) for m in range(0, 1441, 10)]
         top, low = max(max(heights), 8), min(min(heights), -8)
 
         def y(e):
-            return 24 + (top - e) / (top - low) * (h - 72)
+            return 24 + (top - e) / (top - low) * (h - 60)  # the glow fits under the lowest point
         color = 'rgb(%d,%d,%d)' % tuple(round(255 * c) for c in tint())
         line = ' '.join(f'{i * w / 144:.1f},{y(e):.1f}' for i, e in enumerate(heights))
         zero = round(y(0))
@@ -702,7 +702,7 @@ def window():
 <g fill="none" stroke="{color}" stroke-width="1.5"><polyline points="{line}" clip-path="url(#day)" opacity=".85"/>
 <polyline points="{line}" clip-path="url(#night)" opacity=".28"/></g>
 <rect y="{zero}" width="{w}" height="1" fill="url(#fade)"/>
-<circle cx="{x:.1f}" cy="{dot:.1f}" r="46" fill="url(#glow)"/>
+<circle cx="{x:.1f}" cy="{dot:.1f}" r="36" fill="url(#glow)"/>
 <circle cx="{x:.1f}" cy="{dot:.1f}" r="5.5" fill="{color}"/></svg>'''
         loader = GdkPixbuf.PixbufLoader()
         loader.write(svg.encode())
@@ -710,10 +710,10 @@ def window():
         sky.set_from_pixbuf(loader.get_pixbuf())
     box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=22, margin=24, margin_top=4)
     page.add(box)
-    head = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+    head = Gtk.Box(spacing=16)
     clock, event = text('', 'time'), text('', 'dim', valign=Gtk.Align.CENTER)
     head.add(clock)
-    place = Gtk.Box(spacing=8)
+    place = Gtk.Box(spacing=8, valign=Gtk.Align.END, margin_bottom=10)
     place.add(event)
     head.add(place)
     box.add(head)
@@ -739,7 +739,7 @@ def window():
     store = Gtk.ListStore(str)
     for n in sorted(names):
         store.append([n])
-    city = Gtk.Entry(text=cfg['city'], placeholder_text='City', width_chars=16, has_frame=False)
+    city = Gtk.Entry(text=cfg['city'], placeholder_text='City', width_chars=13, has_frame=False)
     done = Gtk.EntryCompletion(model=store, text_column=0, minimum_key_length=1)
     done.set_match_func(lambda c, key, it: key in store[it][0].lower())
     city.set_completion(done)
@@ -765,7 +765,7 @@ def window():
         modes.pack_start(b, True, True, 0)
     box.add(modes)
 
-    def slider(name, start, moved):
+    def slider(parent, name, start, moved):
         group = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
         row = Gtk.Box()
         value = text(str(start), 'value')
@@ -782,7 +782,7 @@ def window():
         s.connect('value-changed', update)
         group.add(row)
         group.add(s)
-        box.add(group)
+        parent.add(group)
         return s, value
 
     # Brightness belongs to the monitor: it is not saved here, and the service never touches it.
@@ -852,7 +852,7 @@ def window():
         return True
     GLib.timeout_add(1000, reread)
 
-    light, light_value = slider('Brightness', 0, dim)
+    light, light_value = slider(box, 'Brightness', 0, dim)
     show_light()
     threading.Thread(target=follow, daemon=True).start()
 
@@ -862,9 +862,17 @@ def window():
             touched = time.time()
             change(**{key: v})
         return moved
-    for key, name in (('intensity', 'Intensity'), ('warmth', 'Warmth'), ('dim', 'Night dimming')):
-        slider(name, cfg[key], night(key))
+    evening = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16, margin_top=4)
+    evening.add(text('AT NIGHT', 'brand'))
+    box.add(evening)
+    for key, name in (('intensity', 'Intensity'), ('warmth', 'Warmth'), ('dim', 'Dimming')):
+        slider(evening, name, cfg[key], night(key))
 
+    line = Gtk.Box()
+    line.get_style_context().add_class('line')
+    box.add(line)
+    rows = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
+    box.add(rows)
     screens = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
     # Rows are there from the start, because the window can't grow once it is open.
     for _, data in monitor_ids().values():
@@ -873,7 +881,7 @@ def window():
         screens.add(row)
     if not screens.get_children():
         screens.add(text('No monitors found', 'dim'))
-    box.add(screens)
+    rows.add(screens)
 
     def toggled(switch, _, m):
         rest = [x for x in cfg['monitors'] if x['id'] != m['id']]
@@ -907,20 +915,14 @@ def window():
         show_light()
     threading.Thread(target=lambda: GLib.idle_add(found, detect()), daemon=True).start()
 
-    line = Gtk.Box()
-    line.get_style_context().add_class('line')
-    box.add(line)
-    options = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
-    box.add(options)
-
     def option(name, active, action, enabled=True):
-        row = Gtk.Box()
-        row.pack_start(text(name, 'dim'), True, True, 0)
+        row = Gtk.Box(height_request=20)
+        row.pack_start(text(name, 'value'), True, True, 0)
         s = Gtk.Switch(active=active, sensitive=enabled, valign=Gtk.Align.CENTER)
         s.get_accessible().set_name(name)
         s.connect('notify::active', lambda w, _: action(w.get_active()))
         row.add(s)
-        options.add(row)
+        rows.add(row)
 
     def service(*args):
         return subprocess.run(['systemctl', '--user', *args, APP], capture_output=True, text=True).stdout.strip()

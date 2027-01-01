@@ -2,7 +2,7 @@
 
 A night light for Linux that keeps blacks black.
 
-![The Monitor Dusk window: a curve of today's sun, the time of sunset in Lisbon, and sliders for brightness, intensity, warmth and night dimming](docs/hero.webp)
+![The Monitor Dusk window: a curve of today's sun, the time of sunset in Lisbon, a brightness slider, and intensity, warmth and dimming under At night](docs/hero.webp)
 
 From sunset it slowly warms the screen, over half an hour, by lowering green and
 blue in the monitor itself. From sunrise it brings your colours back the same way.
@@ -57,7 +57,7 @@ The accent in the window is the colour white takes on at night.
 **Brightness** sets the monitor's own backlight, day and night. You can also
 scroll over the moon.
 
-**Night dimming** lowers the brightness along with the colours, and brings it back
+**Dimming**, under At night, lowers the brightness along with the colours, and brings it back
 in the morning. At 0 it is off. If you change the brightness yourself during the
 night, Dusk leaves it alone until the next evening.
 
